@@ -123,6 +123,7 @@ final class OvernightRawNotificationSpool: @unchecked Sendable {
   private var lastError: String?
   private var lastSyncAt = Date.distantPast
   private var lastEventLogSyncAt = Date.distantPast
+  private var lastCommandWriteSyncAt = Date.distantPast
   private var metadata: [String: Any] = [:]
   private var finalSummary: [String: Any] = [:]
   private var handlesClosed = false
@@ -208,6 +209,7 @@ final class OvernightRawNotificationSpool: @unchecked Sendable {
         self.lastError = nil
         self.lastSyncAt = .distantPast
         self.lastEventLogSyncAt = .distantPast
+        self.lastCommandWriteSyncAt = .distantPast
         self.metadata = metadata
         self.finalSummary = [:]
         self.handlesClosed = false
@@ -321,6 +323,7 @@ final class OvernightRawNotificationSpool: @unchecked Sendable {
         self.lastError = nil
         self.lastSyncAt = .distantPast
         self.lastEventLogSyncAt = .distantPast
+        self.lastCommandWriteSyncAt = .distantPast
         self.metadata = metadata
         self.finalSummary = [:]
         self.handlesClosed = false
@@ -502,7 +505,14 @@ final class OvernightRawNotificationSpool: @unchecked Sendable {
         try handle.write(contentsOf: Data([0x0a]))
         commandWriteCount += 1
         commandWriteByteCount += data.count + 1
-        synchronizeHandleLocked(handle, label: "command writes sync")
+        // Command writes burst during the sync handshake; coalesce their fsyncs so the
+        // handshake isn't stalled by an F_FULLFSYNC per write. Sparse writes still sync
+        // individually (they fall outside the interval), preserving their durability.
+        let now = Date()
+        if now.timeIntervalSince(lastCommandWriteSyncAt) >= Self.rawNotificationSyncInterval,
+          synchronizeHandleLocked(handle, label: "command writes sync") {
+          lastCommandWriteSyncAt = now
+        }
       } catch {
         recordFileErrorLocked("command write append", error)
       }

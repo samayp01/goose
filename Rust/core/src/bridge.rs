@@ -62,6 +62,7 @@ use crate::{
     },
     historical_sync::{
         HistoricalSyncDryRunInput, HistoricalSyncGeneration, HistoricalSyncPhysicalValidationInput,
+        HistoricalSyncRangeState, historical_sync_delta_decision,
         historical_sync_physical_evidence_template, run_historical_sync_dry_run,
         validate_historical_sync_physical_evidence,
     },
@@ -1175,6 +1176,25 @@ struct OvernightMirrorCountsArgs {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct SyncDeltaDecisionArgs {
+    database_path: String,
+    device_id: String,
+    page_current: i64,
+    page_oldest: i64,
+    page_end: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SyncRecordWatermarkArgs {
+    database_path: String,
+    device_id: String,
+    page_current: i64,
+    page_oldest: i64,
+    page_end: i64,
+    synced_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct OvernightMirrorSessionArgs {
     session_id: String,
     started_at: String,
@@ -2263,6 +2283,14 @@ fn handle_bridge_request_inner(request: BridgeRequest) -> BridgeResponse {
             .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
         "overnight.mirror_counts" => request_args::<OvernightMirrorCountsArgs>(&request)
             .and_then(overnight_mirror_counts_bridge)
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "sync.delta_decision" => request_args::<SyncDeltaDecisionArgs>(&request)
+            .and_then(sync_delta_decision_bridge)
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "sync.record_watermark" => request_args::<SyncRecordWatermarkArgs>(&request)
+            .and_then(sync_record_watermark_bridge)
             .map(|value| bridge_ok(&request.request_id, value))
             .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
         "capture.timeline" => request_args::<CaptureTimelineArgs>(&request)
@@ -5308,6 +5336,34 @@ fn capture_import_frame_batch_bridge(
     )?;
     serde_json::to_value(report).map_err(|error| {
         GooseError::message(format!("cannot serialize capture import report: {error}"))
+    })
+}
+
+fn sync_delta_decision_bridge(args: SyncDeltaDecisionArgs) -> GooseResult<serde_json::Value> {
+    let store = open_bridge_store(&args.database_path)?;
+    let watermark = store.device_sync_watermark(&args.device_id)?;
+    let range = HistoricalSyncRangeState {
+        page_current: args.page_current,
+        page_oldest: args.page_oldest,
+        page_end: args.page_end,
+    };
+    let decision = historical_sync_delta_decision(watermark.as_ref(), &range);
+    serde_json::to_value(decision).map_err(|error| {
+        GooseError::message(format!("cannot serialize sync delta decision: {error}"))
+    })
+}
+
+fn sync_record_watermark_bridge(args: SyncRecordWatermarkArgs) -> GooseResult<serde_json::Value> {
+    let store = open_bridge_store(&args.database_path)?;
+    let watermark = store.upsert_device_sync_watermark(
+        &args.device_id,
+        args.page_current,
+        args.page_oldest,
+        args.page_end,
+        &args.synced_at,
+    )?;
+    serde_json::to_value(watermark).map_err(|error| {
+        GooseError::message(format!("cannot serialize device sync watermark: {error}"))
     })
 }
 

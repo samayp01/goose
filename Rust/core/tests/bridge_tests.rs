@@ -8717,3 +8717,81 @@ fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
 fn put_i16(bytes: &mut [u8], offset: usize, value: i16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
+
+#[test]
+fn bridge_sync_delta_decision_skips_when_up_to_date_and_streams_when_new() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let db = tempdir.path().join("goose.sqlite");
+    let db_path = db.display().to_string();
+
+    // No watermark yet, and the band reports unread pages -> must stream.
+    let cold = request(serde_json::json!({
+        "schema": "goose.bridge.request.v1",
+        "request_id": "sync-delta-cold",
+        "method": "sync.delta_decision",
+        "args": {
+            "database_path": db_path,
+            "device_id": "device-a",
+            "page_current": 120,
+            "page_oldest": 100,
+            "page_end": 1000
+        }
+    }));
+    assert!(cold.ok, "{:?}", cold.error);
+    let cold = cold.result.unwrap();
+    assert_eq!(cold["should_stream"], true);
+    assert_eq!(cold["pages_behind"], 20);
+    assert_eq!(cold["had_watermark"], false);
+
+    // Record a watermark at the band's newest page after a successful sync.
+    let recorded = request(serde_json::json!({
+        "schema": "goose.bridge.request.v1",
+        "request_id": "sync-record",
+        "method": "sync.record_watermark",
+        "args": {
+            "database_path": db_path,
+            "device_id": "device-a",
+            "page_current": 120,
+            "page_oldest": 120,
+            "page_end": 1000,
+            "synced_at": "2026-06-12T01:00:00Z"
+        }
+    }));
+    assert!(recorded.ok, "{:?}", recorded.error);
+    assert_eq!(recorded.result.unwrap()["sync_count"], 1);
+
+    // Band now reports nothing unread -> skip streaming.
+    let warm = request(serde_json::json!({
+        "schema": "goose.bridge.request.v1",
+        "request_id": "sync-delta-warm",
+        "method": "sync.delta_decision",
+        "args": {
+            "database_path": db_path,
+            "device_id": "device-a",
+            "page_current": 120,
+            "page_oldest": 120,
+            "page_end": 1000
+        }
+    }));
+    assert!(warm.ok, "{:?}", warm.error);
+    let warm = warm.result.unwrap();
+    assert_eq!(warm["should_stream"], false);
+    assert_eq!(warm["had_watermark"], true);
+    assert_eq!(warm["reason"], "band_reports_no_unread_pages");
+
+    // New pages written since -> stream again.
+    let new = request(serde_json::json!({
+        "schema": "goose.bridge.request.v1",
+        "request_id": "sync-delta-new",
+        "method": "sync.delta_decision",
+        "args": {
+            "database_path": db_path,
+            "device_id": "device-a",
+            "page_current": 140,
+            "page_oldest": 120,
+            "page_end": 1000
+        }
+    }));
+    assert!(new.ok, "{:?}", new.error);
+    assert_eq!(new.result.unwrap()["should_stream"], true);
+}

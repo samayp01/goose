@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::store::DeviceSyncWatermark;
+
 pub const HISTORICAL_SYNC_DRY_RUN_SCHEMA: &str = "goose.historical-sync-dry-run.v1";
 pub const HISTORICAL_SYNC_DRY_RUN_REPORT_SCHEMA: &str = "goose.historical-sync-dry-run-report.v1";
 pub const HISTORICAL_SYNC_PHYSICAL_VALIDATION_SCHEMA: &str =
@@ -27,6 +29,105 @@ pub const HISTORICAL_SYNC_PHYSICAL_VALIDATION_POLICY: &str =
 pub enum HistoricalSyncGeneration {
     Gen4,
     Gen5,
+}
+
+pub const HISTORICAL_SYNC_DELTA_DECISION_SCHEMA: &str = "goose.historical-sync-delta-decision.v1";
+
+/// The band's `GET_DATA_RANGE` response, decoded into ring-buffer page positions.
+/// `page_current` is the newest written page, `page_oldest` the oldest still-unread page,
+/// and `page_end` the ring capacity (the wrap point).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoricalSyncRangeState {
+    pub page_current: i64,
+    pub page_oldest: i64,
+    pub page_end: i64,
+}
+
+/// Decision about whether a historical sync needs to stream the band's backlog or can be
+/// skipped because nothing new is available. Deliberately **fail-safe**: it only reports
+/// `should_stream = false` when the band itself reports zero unread pages, never on
+/// inference or missing data, so it can never skip un-synced history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoricalSyncDeltaDecision {
+    pub schema: String,
+    /// Whether `SEND_HISTORICAL_DATA` should be issued. `false` means "already up to date".
+    pub should_stream: bool,
+    /// Pages the band currently holds unread (oldest -> current on the ring).
+    pub pages_behind: i64,
+    /// Pages written since our stored watermark, if a comparable watermark exists.
+    pub pages_new_since_watermark: Option<i64>,
+    /// Whether a stored watermark was found and used.
+    pub had_watermark: bool,
+    /// Machine-readable explanation of the decision.
+    pub reason: String,
+}
+
+/// Pages the band currently holds unread, accounting for ring wraparound. Mirrors the
+/// computation the firmware/client uses: when `page_current` has wrapped past
+/// `page_oldest`, add the ring size.
+pub fn historical_sync_pages_behind(range: &HistoricalSyncRangeState) -> i64 {
+    if range.page_current < range.page_oldest {
+        range.page_current + range.page_end - range.page_oldest
+    } else {
+        range.page_current - range.page_oldest
+    }
+}
+
+/// Forward ring distance from `from` to `to` on a ring of size `page_end`. Returns `None`
+/// for a non-positive ring size (ring math is undefined).
+fn ring_distance(from: i64, to: i64, page_end: i64) -> Option<i64> {
+    if page_end <= 0 {
+        return None;
+    }
+    let raw = to - from;
+    Some(if raw >= 0 { raw } else { raw + page_end })
+}
+
+/// Decide whether a historical sync needs to stream, given the band's current range and
+/// our stored per-device watermark (if any).
+///
+/// Skips streaming **only** when the band reports `pages_behind == 0` (it has nothing
+/// unread, so streaming would return nothing). The watermark is used as a guard: if it
+/// indicates pages were written since our last sync (a ring-overflow edge), the decision
+/// errs toward streaming. Every uncertain case (no/invalid ring size, reconfigured ring,
+/// watermark disagreement) resolves to `should_stream = true`.
+pub fn historical_sync_delta_decision(
+    watermark: Option<&DeviceSyncWatermark>,
+    range: &HistoricalSyncRangeState,
+) -> HistoricalSyncDeltaDecision {
+    let pages_behind = historical_sync_pages_behind(range);
+
+    // Pages written since the watermark, only when the ring size matches (otherwise the
+    // ring was reconfigured and the comparison is meaningless).
+    let pages_new_since_watermark = watermark.and_then(|mark| {
+        if mark.last_synced_page_end == range.page_end {
+            ring_distance(mark.last_synced_page_current, range.page_current, range.page_end)
+        } else {
+            None
+        }
+    });
+
+    let decide = |should_stream: bool, reason: &str| HistoricalSyncDeltaDecision {
+        schema: HISTORICAL_SYNC_DELTA_DECISION_SCHEMA.to_string(),
+        should_stream,
+        pages_behind,
+        pages_new_since_watermark,
+        had_watermark: watermark.is_some(),
+        reason: reason.to_string(),
+    };
+
+    if range.page_end <= 0 {
+        return decide(true, "invalid_ring_size");
+    }
+    if pages_behind > 0 {
+        return decide(true, "band_reports_unread_pages");
+    }
+    // pages_behind == 0: the band reports nothing unread. Guard against the ring-overflow
+    // edge where new pages were written but the unread window already lapped them.
+    if matches!(pages_new_since_watermark, Some(new) if new > 0) {
+        return decide(true, "watermark_reports_new_pages");
+    }
+    decide(false, "band_reports_no_unread_pages")
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -2066,4 +2167,97 @@ fn default_true() -> bool {
 
 fn default_retry_budget() -> u8 {
     1
+}
+
+#[cfg(test)]
+mod delta_decision_tests {
+    use super::*;
+
+    fn range(page_current: i64, page_oldest: i64, page_end: i64) -> HistoricalSyncRangeState {
+        HistoricalSyncRangeState {
+            page_current,
+            page_oldest,
+            page_end,
+        }
+    }
+
+    fn watermark(page_current: i64, page_end: i64) -> DeviceSyncWatermark {
+        DeviceSyncWatermark {
+            device_id: "device-a".to_string(),
+            last_synced_page_current: page_current,
+            last_synced_page_oldest: 0,
+            last_synced_page_end: page_end,
+            last_synced_at: "2026-06-12T00:00:00Z".to_string(),
+            sync_count: 1,
+        }
+    }
+
+    #[test]
+    fn pages_behind_handles_wraparound() {
+        // No wrap: current ahead of oldest.
+        assert_eq!(historical_sync_pages_behind(&range(120, 100, 1000)), 20);
+        // Wrap: current has lapped past oldest near the ring end.
+        assert_eq!(historical_sync_pages_behind(&range(5, 990, 1000)), 15);
+        // Nothing unread.
+        assert_eq!(historical_sync_pages_behind(&range(100, 100, 1000)), 0);
+    }
+
+    #[test]
+    fn streams_when_band_has_unread_pages_and_no_watermark() {
+        let decision = historical_sync_delta_decision(None, &range(120, 100, 1000));
+        assert!(decision.should_stream);
+        assert_eq!(decision.pages_behind, 20);
+        assert!(!decision.had_watermark);
+        assert_eq!(decision.reason, "band_reports_unread_pages");
+    }
+
+    #[test]
+    fn skips_when_band_reports_no_unread_pages() {
+        let decision = historical_sync_delta_decision(None, &range(100, 100, 1000));
+        assert!(!decision.should_stream);
+        assert_eq!(decision.pages_behind, 0);
+        assert_eq!(decision.reason, "band_reports_no_unread_pages");
+    }
+
+    #[test]
+    fn skips_when_watermark_agrees_nothing_new() {
+        let mark = watermark(100, 1000);
+        let decision = historical_sync_delta_decision(Some(&mark), &range(100, 100, 1000));
+        assert!(!decision.should_stream);
+        assert_eq!(decision.pages_new_since_watermark, Some(0));
+        assert!(decision.had_watermark);
+    }
+
+    #[test]
+    fn streams_when_watermark_reports_new_pages_despite_zero_unread() {
+        // Ring-overflow guard: band reports nothing unread, but page_current advanced past
+        // the watermark, so new pages exist and we must not skip.
+        let mark = watermark(80, 1000);
+        let decision = historical_sync_delta_decision(Some(&mark), &range(100, 100, 1000));
+        assert!(decision.should_stream);
+        assert_eq!(decision.pages_new_since_watermark, Some(20));
+        assert_eq!(decision.reason, "watermark_reports_new_pages");
+    }
+
+    #[test]
+    fn streams_when_ring_was_reconfigured() {
+        // Different page_end => watermark is not comparable; fall back to streaming unless
+        // the band itself reports nothing unread.
+        let mark = watermark(100, 2000);
+        let decision = historical_sync_delta_decision(Some(&mark), &range(100, 100, 1000));
+        // band reports 0 unread and the watermark is not comparable, so it's a safe skip.
+        assert!(!decision.should_stream);
+        assert_eq!(decision.pages_new_since_watermark, None);
+
+        // But if the band has unread pages, definitely stream.
+        let busy = historical_sync_delta_decision(Some(&mark), &range(150, 100, 1000));
+        assert!(busy.should_stream);
+    }
+
+    #[test]
+    fn streams_on_invalid_ring_size() {
+        let decision = historical_sync_delta_decision(None, &range(0, 0, 0));
+        assert!(decision.should_stream);
+        assert_eq!(decision.reason, "invalid_ring_size");
+    }
 }

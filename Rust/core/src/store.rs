@@ -10,7 +10,7 @@ use crate::{
     protocol::{DeviceType, ParsedFrame},
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub const CURRENT_SCHEMA_VERSION: i64 = 16;
 pub const DEFAULT_RAW_EVIDENCE_PAYLOAD_RETENTION_LIMIT_BYTES: i64 = 512 * 1024 * 1024;
 
 /// Generous upper bound on the decoded payload size of a single raw-evidence row.
@@ -325,6 +325,19 @@ pub struct OvernightHistoricalRangePollInput<'a> {
     pub pending_response_count: i64,
     pub retry_count: i64,
     pub notes: &'a str,
+}
+
+/// Persisted high-water mark of the last successful historical sync for one device.
+/// `last_synced_page_current` is the band's newest written page (ring position) at the
+/// time of that sync, used to detect whether anything new has been written since.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceSyncWatermark {
+    pub device_id: String,
+    pub last_synced_page_current: i64,
+    pub last_synced_page_oldest: i64,
+    pub last_synced_page_end: i64,
+    pub last_synced_at: String,
+    pub sync_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1419,6 +1432,19 @@ impl GooseStore {
                     REFERENCES algorithm_definitions(algorithm_id, version)
             );
 
+            -- Per-device high-water mark of the last successful historical sync. Lets a
+            -- sync skip re-streaming the band's backlog when nothing new has been written
+            -- since the previous sync (see historical_sync::historical_sync_delta_decision).
+            CREATE TABLE IF NOT EXISTS device_sync_watermarks (
+                device_id TEXT PRIMARY KEY,
+                last_synced_page_current INTEGER NOT NULL,
+                last_synced_page_oldest INTEGER NOT NULL,
+                last_synced_page_end INTEGER NOT NULL,
+                last_synced_at TEXT NOT NULL,
+                sync_count INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
             CREATE TABLE IF NOT EXISTS debug_sessions (
                 session_id TEXT PRIMARY KEY,
                 started_at_unix_ms INTEGER NOT NULL,
@@ -1472,7 +1498,8 @@ impl GooseStore {
             INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (13);
             INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (14);
             INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (15);
-            PRAGMA user_version = 15;
+            INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (16);
+            PRAGMA user_version = 16;
             "#,
         )?;
         self.ensure_raw_evidence_columns()?;
@@ -1822,8 +1849,13 @@ impl GooseStore {
         })?;
         let sha256 = sha256_hex(&payload);
 
-        let changed = self.conn.execute(
-            r#"
+        // Cached statement: this runs once per raw BLE notification during overnight
+        // capture, so reusing the prepared statement across the batch avoids re-parsing
+        // the SQL on every insert.
+        let changed = self
+            .conn
+            .prepare_cached(
+                r#"
             INSERT OR IGNORE INTO ble_raw_notifications (
                 session_id,
                 captured_at,
@@ -1845,7 +1877,8 @@ impl GooseStore {
                 decode_status
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             "#,
-            params![
+            )?
+            .execute(params![
                 input.session_id,
                 input.captured_at,
                 input.source,
@@ -1864,8 +1897,7 @@ impl GooseStore {
                 input.byte_count,
                 sha256,
                 input.decode_status,
-            ],
-        )?;
+            ])?;
         Ok(changed > 0)
     }
 
@@ -1884,8 +1916,10 @@ impl GooseStore {
         validate_non_negative("pending_response_count", input.pending_response_count)?;
         validate_non_negative("retry_count", input.retry_count)?;
 
-        let changed = self.conn.execute(
-            r#"
+        let changed = self
+            .conn
+            .prepare_cached(
+                r#"
             INSERT OR IGNORE INTO historical_range_polls (
                 session_id,
                 captured_at,
@@ -1905,7 +1939,8 @@ impl GooseStore {
                 notes
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             "#,
-            params![
+            )?
+            .execute(params![
                 input.session_id,
                 input.captured_at,
                 input.status,
@@ -1922,9 +1957,85 @@ impl GooseStore {
                 input.pending_response_count,
                 input.retry_count,
                 input.notes,
-            ],
-        )?;
+            ])?;
         Ok(changed > 0)
+    }
+
+    /// Record (or advance) the historical-sync high-water mark for a device after a
+    /// successful sync. Increments `sync_count` on update and returns the stored row.
+    pub fn upsert_device_sync_watermark(
+        &self,
+        device_id: &str,
+        page_current: i64,
+        page_oldest: i64,
+        page_end: i64,
+        synced_at: &str,
+    ) -> GooseResult<DeviceSyncWatermark> {
+        validate_required("device_id", device_id)?;
+        validate_required("synced_at", synced_at)?;
+        validate_non_negative("page_current", page_current)?;
+        validate_non_negative("page_oldest", page_oldest)?;
+        validate_non_negative("page_end", page_end)?;
+
+        self.conn.execute(
+            r#"
+            INSERT INTO device_sync_watermarks (
+                device_id,
+                last_synced_page_current,
+                last_synced_page_oldest,
+                last_synced_page_end,
+                last_synced_at,
+                sync_count
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+            ON CONFLICT(device_id) DO UPDATE SET
+                last_synced_page_current = excluded.last_synced_page_current,
+                last_synced_page_oldest = excluded.last_synced_page_oldest,
+                last_synced_page_end = excluded.last_synced_page_end,
+                last_synced_at = excluded.last_synced_at,
+                sync_count = device_sync_watermarks.sync_count + 1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            "#,
+            params![device_id, page_current, page_oldest, page_end, synced_at],
+        )?;
+
+        self.device_sync_watermark(device_id)?.ok_or_else(|| {
+            GooseError::message("device sync watermark missing immediately after upsert")
+        })
+    }
+
+    /// Read the stored historical-sync high-water mark for a device, if any.
+    pub fn device_sync_watermark(
+        &self,
+        device_id: &str,
+    ) -> GooseResult<Option<DeviceSyncWatermark>> {
+        validate_required("device_id", device_id)?;
+        let mut statement = self.conn.prepare_cached(
+            r#"
+            SELECT
+                device_id,
+                last_synced_page_current,
+                last_synced_page_oldest,
+                last_synced_page_end,
+                last_synced_at,
+                sync_count
+            FROM device_sync_watermarks
+            WHERE device_id = ?1
+            "#,
+        )?;
+        let mut rows = statement.query_map(params![device_id], |row| {
+            Ok(DeviceSyncWatermark {
+                device_id: row.get(0)?,
+                last_synced_page_current: row.get(1)?,
+                last_synced_page_oldest: row.get(2)?,
+                last_synced_page_end: row.get(3)?,
+                last_synced_at: row.get(4)?,
+                sync_count: row.get(5)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
     }
 
     pub fn insert_raw_evidence(&self, input: RawEvidenceInput<'_>) -> GooseResult<bool> {

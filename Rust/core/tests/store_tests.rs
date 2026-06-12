@@ -3308,3 +3308,33 @@ fn payload_compaction_skips_measurement_well_under_limit() {
         GET_HELLO_FRAME
     );
 }
+
+#[test]
+fn device_sync_watermark_upserts_and_increments_sync_count() {
+    let store = GooseStore::open_in_memory().unwrap();
+
+    assert!(store.device_sync_watermark("device-a").unwrap().is_none());
+
+    let first = store
+        .upsert_device_sync_watermark("device-a", 120, 100, 1000, "2026-06-12T01:00:00Z")
+        .unwrap();
+    assert_eq!(first.last_synced_page_current, 120);
+    assert_eq!(first.last_synced_page_oldest, 100);
+    assert_eq!(first.last_synced_page_end, 1000);
+    assert_eq!(first.sync_count, 1);
+
+    let second = store
+        .upsert_device_sync_watermark("device-a", 200, 180, 1000, "2026-06-12T05:00:00Z")
+        .unwrap();
+    assert_eq!(second.last_synced_page_current, 200);
+    assert_eq!(second.sync_count, 2, "sync_count should increment on update");
+
+    // A different device is tracked independently.
+    let other = store
+        .upsert_device_sync_watermark("device-b", 10, 0, 500, "2026-06-12T05:00:00Z")
+        .unwrap();
+    assert_eq!(other.sync_count, 1);
+
+    let read = store.device_sync_watermark("device-a").unwrap().unwrap();
+    assert_eq!(read, second);
+}
