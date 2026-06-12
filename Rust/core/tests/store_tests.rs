@@ -14,7 +14,8 @@ use goose_core::{
     store::{
         ActivityIntervalInput, ActivityLabelInput, ActivityMetricInput, ActivitySessionInput,
         AlgorithmPreferenceRecord, CURRENT_SCHEMA_VERSION, CalibrationLabelInput,
-        CaptureSessionInput, CommandValidationRecord, DailyActivityMetricInput,
+        CaptureSessionInput, CommandValidationRecord, DEFAULT_RAW_EVIDENCE_PAYLOAD_RETENTION_LIMIT_BYTES,
+        DailyActivityMetricInput,
         DailyRecoveryMetricInput, DebugCommandRow, DebugEventRow, DebugSessionRow,
         DecodedFrameInput, ExternalSleepSessionInput, ExternalSleepStageInput, GooseStore,
         HourlyActivityMetricInput, MetricDebugFeatureInput, MetricProvenanceInput,
@@ -3192,5 +3193,118 @@ fn debug_stream_rows_persist_with_session_command_and_event_ordering() {
             .unwrap_err()
             .to_string()
             .contains("JSON object")
+    );
+}
+
+// --- Performance-hardening regression tests -------------------------------------------
+
+#[test]
+fn migration_creates_hot_path_indexes_and_current_schema_version() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let db = tempdir.path().join("goose.sqlite");
+    let store = GooseStore::open(&db).unwrap();
+
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+    let index_names: std::collections::BTreeSet<String> = store
+        .index_names_for_table("raw_evidence")
+        .unwrap()
+        .into_iter()
+        .chain(store.index_names_for_table("decoded_frames").unwrap())
+        .collect();
+
+    assert!(
+        index_names.contains("idx_raw_evidence_captured_at"),
+        "missing raw_evidence captured_at index: {index_names:?}"
+    );
+    assert!(
+        index_names.contains("idx_decoded_frames_evidence_id"),
+        "missing decoded_frames evidence_id index: {index_names:?}"
+    );
+}
+
+#[test]
+fn file_backed_store_enables_wal_journal_mode() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let db = tempdir.path().join("goose.sqlite");
+    let store = GooseStore::open(&db).unwrap();
+
+    let journal_mode = store.journal_mode().unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+}
+
+#[test]
+fn decoded_frame_row_from_parsed_matches_database_read_back() {
+    let store = GooseStore::open_in_memory().unwrap();
+    let raw = hex::decode(GET_HELLO_FRAME).unwrap();
+    let parsed = parse_frame_hex(DeviceType::Goose, GET_HELLO_FRAME).unwrap();
+
+    store
+        .insert_raw_evidence(RawEvidenceInput {
+            evidence_id: "frame-roundtrip",
+            source: "synthetic.fixture",
+            captured_at: "2026-05-27T00:00:00Z",
+            device_model: "WHOOP 5.0 Goose",
+            payload: &raw,
+            sensitivity: "public-test-fixture",
+            capture_session_id: None,
+        })
+        .unwrap();
+    store
+        .insert_decoded_frame(DecodedFrameInput {
+            frame_id: "frame-roundtrip.frame.0",
+            evidence_id: "frame-roundtrip",
+            parsed: &parsed,
+            parser_version: "goose-core/0.1.0",
+        })
+        .unwrap();
+
+    let from_db = store
+        .decoded_frame("frame-roundtrip.frame.0")
+        .unwrap()
+        .unwrap();
+    let in_memory = GooseStore::decoded_frame_row_from_parsed(
+        "frame-roundtrip.frame.0",
+        "frame-roundtrip",
+        "2026-05-27T00:00:00Z",
+        &parsed,
+        "goose-core/0.1.0",
+    )
+    .unwrap();
+
+    // The in-memory row the ingestion path uses must be byte-identical to a database
+    // read-back, otherwise the timeline would diverge from what is persisted.
+    assert_eq!(in_memory, from_db);
+}
+
+#[test]
+fn payload_compaction_skips_measurement_well_under_limit() {
+    let store = GooseStore::open_in_memory().unwrap();
+    let raw = hex::decode(GET_HELLO_FRAME).unwrap();
+    store
+        .insert_raw_evidence(RawEvidenceInput {
+            evidence_id: "frame-retained",
+            source: "synthetic.fixture",
+            captured_at: "2026-05-27T00:00:00Z",
+            device_model: "WHOOP 5.0 Goose",
+            payload: &raw,
+            sensitivity: "public-test-fixture",
+            capture_session_id: None,
+        })
+        .unwrap();
+
+    let report = store
+        .compact_raw_evidence_payloads_to_limit(DEFAULT_RAW_EVIDENCE_PAYLOAD_RETENTION_LIMIT_BYTES)
+        .unwrap();
+
+    // Far under the limit: the cheap pre-check skips the full payload scan, does no work,
+    // and leaves the payload intact.
+    assert_eq!(report.compacted_rows, 0);
+    assert_eq!(report.freed_bytes, 0);
+    assert_eq!(report.before_bytes, 0);
+    assert_eq!(report.after_bytes, 0);
+    assert_eq!(
+        store.raw_evidence("frame-retained").unwrap().unwrap().payload_hex,
+        GET_HELLO_FRAME
     );
 }

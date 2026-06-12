@@ -372,6 +372,29 @@ struct SleepV2BevelTrendChart: View {
   let anchorDate: Date
   @Binding var selection: SleepV2BevelTrendSelection?
 
+  /// Interpolated + sinusoidally smoothed series, computed once per view value. The chart
+  /// has ~15 sub-builders that each read the series within a single `body` pass, and the
+  /// drag gesture re-renders `body` on every touch move; computing this eagerly in `init`
+  /// (it depends only on `snapshot` and `selectedRange`) avoids rebuilding it each time.
+  private let expandedValues: [Double]
+
+  init(
+    snapshot: HealthMetricSnapshot,
+    palette: SleepV2Palette,
+    tint: Color,
+    selectedRange: String,
+    anchorDate: Date,
+    selection: Binding<SleepV2BevelTrendSelection?>
+  ) {
+    self.snapshot = snapshot
+    self.palette = palette
+    self.tint = tint
+    self.selectedRange = selectedRange
+    self.anchorDate = anchorDate
+    self._selection = selection
+    self.expandedValues = Self.makeExpandedValues(snapshot: snapshot, selectedRange: selectedRange)
+  }
+
   private var values: [Double] {
     expandedValues
   }
@@ -575,7 +598,10 @@ struct SleepV2BevelTrendChart: View {
     }
   }
 
-  private var expandedValues: [Double] {
+  private static func makeExpandedValues(
+    snapshot: HealthMetricSnapshot,
+    selectedRange: String
+  ) -> [Double] {
     let base = snapshot.trend.points.map(\.value)
     guard !base.isEmpty else { return [] }
     if selectedRange == "1D" {

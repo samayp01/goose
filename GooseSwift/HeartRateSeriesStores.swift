@@ -63,7 +63,11 @@ final class HeartRateSeriesStore {
 
   private static let retention: TimeInterval = 7 * 24 * 60 * 60
   private static let maxSamples = 100_000
-  private static let persistDelay: TimeInterval = 1.0
+  // Each persist re-encodes the whole sample array (an O(n) JSON encode), so it is
+  // debounced. A 4s window keeps that background work to ~once every few seconds during
+  // continuous streaming while `registerLifecycleFlush()` guarantees a flush on the
+  // app-background/terminate transitions so the wider window never loses samples.
+  private static let persistDelay: TimeInterval = 4.0
   private static let updateNotificationInterval: TimeInterval = 2.0
 
   private let url: URL
@@ -72,11 +76,43 @@ final class HeartRateSeriesStore {
   private var samples: [HeartRateSamplePoint]
   private var pendingWrite: DispatchWorkItem?
   private var lastNotificationAt = Date.distantPast
+  private var lifecycleObservers: [NSObjectProtocol] = []
 
   init(url: URL = HeartRateSeriesStore.defaultURL()) {
     self.url = url
     self.samples = Self.loadSamples(from: url)
     prune(relativeTo: Date())
+    registerLifecycleFlush()
+  }
+
+  deinit {
+    lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
+  }
+
+  /// Flush pending samples when the app is backgrounded or terminated, since the debounced
+  /// background write can otherwise be cut off before it runs.
+  private func registerLifecycleFlush() {
+    let center = NotificationCenter.default
+    for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+      let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+        self?.flushPendingWrites()
+      }
+      lifecycleObservers.append(token)
+    }
+  }
+
+  /// Cancel any debounced write and persist the current samples immediately on the write
+  /// queue. Safe to call repeatedly; the atomic write is idempotent.
+  func flushPendingWrites() {
+    stateLock.lock()
+    pendingWrite?.cancel()
+    pendingWrite = nil
+    let url = self.url
+    let payload = HeartRateSeriesFile(version: 1, samples: self.samples)
+    stateLock.unlock()
+    writeQueue.async {
+      Self.persist(payload: payload, to: url)
+    }
   }
 
   func append(bpm: Int, source: String, capturedAt: Date) -> Bool {
@@ -343,7 +379,9 @@ final class HRVSeriesStore {
 
   private static let retention: TimeInterval = 14 * 24 * 60 * 60
   private static let maxSamples = 20_000
-  private static let persistDelay: TimeInterval = 1.0
+  // See `HeartRateSeriesStore.persistDelay`: the persist re-encodes the whole array, so a
+  // 4s debounce reduces background work, with a lifecycle flush covering the wider window.
+  private static let persistDelay: TimeInterval = 4.0
   private static let updateNotificationInterval: TimeInterval = 2.0
 
   private let url: URL
@@ -352,6 +390,7 @@ final class HRVSeriesStore {
   private var samples: [HRVSamplePoint]
   private var pendingWrite: DispatchWorkItem?
   private var lastNotificationAt = Date.distantPast
+  private var lifecycleObservers: [NSObjectProtocol] = []
 
   init(url: URL = HRVSeriesStore.defaultURL()) {
     self.url = url
@@ -361,6 +400,37 @@ final class HRVSeriesStore {
       schedulePersist()
     }
     prune(relativeTo: Date())
+    registerLifecycleFlush()
+  }
+
+  deinit {
+    lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
+  }
+
+  /// Flush pending samples when the app is backgrounded or terminated, since the debounced
+  /// background write can otherwise be cut off before it runs.
+  private func registerLifecycleFlush() {
+    let center = NotificationCenter.default
+    for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+      let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+        self?.flushPendingWrites()
+      }
+      lifecycleObservers.append(token)
+    }
+  }
+
+  /// Cancel any debounced write and persist the current samples immediately on the write
+  /// queue. Safe to call repeatedly; the atomic write is idempotent.
+  func flushPendingWrites() {
+    stateLock.lock()
+    pendingWrite?.cancel()
+    pendingWrite = nil
+    let url = self.url
+    let payload = HRVSeriesFile(version: 1, samples: self.samples)
+    stateLock.unlock()
+    writeQueue.async {
+      Self.persist(payload: payload, to: url)
+    }
   }
 
   func append(rmssdMS: Double, rrIntervalCount: Int, source: String, capturedAt: Date) -> Bool {

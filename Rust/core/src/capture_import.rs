@@ -9,7 +9,7 @@ use crate::{
     protocol::{DeviceType, decode_hex_with_whitespace, parse_frame},
     store::{
         CaptureSessionInput, DEFAULT_RAW_EVIDENCE_PAYLOAD_RETENTION_LIMIT_BYTES, DecodedFrameInput,
-        GooseStore, RawEvidenceInput, RawEvidencePayloadRetentionReport,
+        DecodedFrameRow, GooseStore, RawEvidenceInput, RawEvidencePayloadRetentionReport,
     },
     timeline::{PacketTimelineRow, packet_timeline_from_decoded_frames},
 };
@@ -272,7 +272,7 @@ fn import_captured_frame_batch_with_output_options_in_transaction(
     }
 
     for frame in frames {
-        let result =
+        let (result, decoded_row) =
             import_captured_frame_timed(store, frame, options.parser_version, &mut timing)?;
         if result.imported_raw {
             raw_inserted += 1;
@@ -291,11 +291,17 @@ fn import_captured_frame_batch_with_output_options_in_transaction(
         if !result.issues.is_empty() {
             issues.push(format!("{} failed import", result.evidence_id));
         }
-        if output_options.include_timeline_rows
-            && result.parse_ok
-            && let Some(row) = store.decoded_frame(&result.frame_id)?
-        {
-            decoded_rows.push(row);
+        if output_options.include_timeline_rows && result.parse_ok {
+            // Newly inserted frames reuse the in-memory row; pre-existing frames fall
+            // back to a database read so the timeline reflects the canonical stored row.
+            match decoded_row {
+                Some(row) => decoded_rows.push(row),
+                None => {
+                    if let Some(row) = store.decoded_frame(&result.frame_id)? {
+                        decoded_rows.push(row);
+                    }
+                }
+            }
         }
         if output_options.include_results || !result.issues.is_empty() {
             results.push(result);
@@ -540,15 +546,19 @@ fn import_captured_frame(
     parser_version: &str,
 ) -> GooseResult<CapturedFrameImportResult> {
     let mut timing = CapturedFrameBatchTimingAccumulator::default();
-    import_captured_frame_timed(store, frame, parser_version, &mut timing)
+    import_captured_frame_timed(store, frame, parser_version, &mut timing).map(|(result, _row)| result)
 }
 
+/// Import a single captured frame, returning the import result and — when the frame was
+/// newly inserted — the in-memory [`DecodedFrameRow`] for it. Returning the row lets the
+/// batch path build the packet timeline without re-reading each just-written frame from
+/// the database.
 fn import_captured_frame_timed(
     store: &GooseStore,
     frame: &CapturedFrameInput,
     parser_version: &str,
     timing: &mut CapturedFrameBatchTimingAccumulator,
-) -> GooseResult<CapturedFrameImportResult> {
+) -> GooseResult<(CapturedFrameImportResult, Option<DecodedFrameRow>)> {
     let mut issues = Vec::new();
     let frame_id = frame
         .frame_id
@@ -562,20 +572,26 @@ fn import_captured_frame_timed(
             timing.hex_decode_us = timing
                 .hex_decode_us
                 .saturating_add(elapsed_us_u64(hex_decode_started));
-            return Ok(CapturedFrameImportResult {
-                evidence_id: frame.evidence_id.clone(),
-                frame_id,
-                imported_raw: false,
-                imported_frame: false,
-                parse_ok: false,
-                packet_type: None,
-                packet_type_name: None,
-                sequence: None,
-                command_or_event: None,
-                parsed_payload_kind: None,
-                next_actions: capture_import_next_actions(&frame.evidence_id, &[error.to_string()]),
-                issues: vec![error.to_string()],
-            });
+            return Ok((
+                CapturedFrameImportResult {
+                    evidence_id: frame.evidence_id.clone(),
+                    frame_id,
+                    imported_raw: false,
+                    imported_frame: false,
+                    parse_ok: false,
+                    packet_type: None,
+                    packet_type_name: None,
+                    sequence: None,
+                    command_or_event: None,
+                    parsed_payload_kind: None,
+                    next_actions: capture_import_next_actions(
+                        &frame.evidence_id,
+                        &[error.to_string()],
+                    ),
+                    issues: vec![error.to_string()],
+                },
+                None,
+            ));
         }
     };
     timing.hex_decode_us = timing
@@ -636,20 +652,23 @@ fn import_captured_frame_timed(
                 .frame_parse_us
                 .saturating_add(elapsed_us_u64(frame_parse_started));
             issues.push(error.to_string());
-            return Ok(CapturedFrameImportResult {
-                evidence_id: frame.evidence_id.clone(),
-                frame_id,
-                imported_raw,
-                imported_frame: false,
-                parse_ok: false,
-                packet_type: None,
-                packet_type_name: None,
-                sequence: None,
-                command_or_event: None,
-                parsed_payload_kind: None,
-                next_actions: capture_import_next_actions(&frame.evidence_id, &issues),
-                issues,
-            });
+            return Ok((
+                CapturedFrameImportResult {
+                    evidence_id: frame.evidence_id.clone(),
+                    frame_id,
+                    imported_raw,
+                    imported_frame: false,
+                    parse_ok: false,
+                    packet_type: None,
+                    packet_type_name: None,
+                    sequence: None,
+                    command_or_event: None,
+                    parsed_payload_kind: None,
+                    next_actions: capture_import_next_actions(&frame.evidence_id, &issues),
+                    issues,
+                },
+                None,
+            ));
         }
     };
     timing.frame_parse_us = timing
@@ -673,20 +692,38 @@ fn import_captured_frame_timed(
         .decoded_insert_us
         .saturating_add(elapsed_us_u64(decoded_insert_started));
 
-    Ok(CapturedFrameImportResult {
-        evidence_id: frame.evidence_id.clone(),
-        frame_id,
-        imported_raw,
-        imported_frame,
-        parse_ok: issues.is_empty(),
-        packet_type: parsed.packet_type,
-        packet_type_name: parsed.packet_type_name.clone(),
-        sequence: parsed.sequence,
-        command_or_event: parsed.command_or_event,
-        parsed_payload_kind: parsed.parsed_payload.as_ref().map(parsed_payload_kind),
-        next_actions: capture_import_next_actions(&frame.evidence_id, &issues),
-        issues,
-    })
+    // Only a newly inserted frame is guaranteed to match `parsed` on disk. If the frame
+    // already existed (`INSERT OR IGNORE` ignored this write), the canonical row may
+    // differ, so we leave the row to the batch path to read back from the database.
+    let decoded_row = if imported_frame {
+        Some(GooseStore::decoded_frame_row_from_parsed(
+            &frame_id,
+            &frame.evidence_id,
+            &frame.captured_at,
+            &parsed,
+            parser_version,
+        )?)
+    } else {
+        None
+    };
+
+    Ok((
+        CapturedFrameImportResult {
+            evidence_id: frame.evidence_id.clone(),
+            frame_id,
+            imported_raw,
+            imported_frame,
+            parse_ok: issues.is_empty(),
+            packet_type: parsed.packet_type,
+            packet_type_name: parsed.packet_type_name.clone(),
+            sequence: parsed.sequence,
+            command_or_event: parsed.command_or_event,
+            parsed_payload_kind: parsed.parsed_payload.as_ref().map(parsed_payload_kind),
+            next_actions: capture_import_next_actions(&frame.evidence_id, &issues),
+            issues,
+        },
+        decoded_row,
+    ))
 }
 
 fn import_frame_fixture(

@@ -1,10 +1,12 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CStr, CString},
     fs,
+    ops::Deref,
     os::raw::c_char,
     path::{Path, PathBuf},
     ptr,
+    sync::{Mutex, OnceLock},
     time::Instant,
 };
 
@@ -7522,11 +7524,81 @@ fn latest_matching_calibration_run(
         }))
 }
 
-fn open_bridge_store(database_path: &str) -> GooseResult<GooseStore> {
+/// Idle connections retained per database path. Bridge calls are short-lived and the
+/// app uses a single database, so peak concurrency is small; this cap simply bounds
+/// growth if many distinct paths are ever opened (e.g. across a long-running test run).
+const MAX_POOLED_CONNECTIONS_PER_PATH: usize = 8;
+
+/// Process-wide pool of already-migrated SQLite connections, keyed by database path.
+///
+/// The bridge opens a store on nearly every call. Opening a fresh connection each time
+/// re-runs the full schema migration and starts with an empty prepared-statement cache,
+/// so the per-call fixed cost dwarfs the actual query work. Recycling a pooled
+/// connection skips migration entirely and preserves the `prepare_cached` statements
+/// across calls. `GooseStore` owns a `rusqlite::Connection`, which is `Send` but not
+/// `Sync`; the pool only ever hands a connection to one thread at a time (it is moved
+/// out on checkout and moved back on drop), so concurrent bridge calls on the same path
+/// transparently get distinct connections.
+static STORE_POOL: OnceLock<Mutex<HashMap<PathBuf, Vec<GooseStore>>>> = OnceLock::new();
+
+fn store_pool() -> &'static Mutex<HashMap<PathBuf, Vec<GooseStore>>> {
+    STORE_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// RAII handle that lends a pooled, migrated [`GooseStore`] for the duration of one
+/// bridge call and returns it to the pool on drop. It derefs to `GooseStore`, so call
+/// sites use it exactly like an owned store.
+struct PooledStore {
+    path: PathBuf,
+    store: Option<GooseStore>,
+}
+
+impl Deref for PooledStore {
+    type Target = GooseStore;
+
+    fn deref(&self) -> &GooseStore {
+        self.store
+            .as_ref()
+            .expect("pooled store is present until drop")
+    }
+}
+
+impl Drop for PooledStore {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        // A poisoned pool mutex only occurs if another thread panicked while holding it.
+        // In that case we drop the connection instead of recycling it rather than
+        // propagating the panic out of a destructor.
+        if let Ok(mut pool) = store_pool().lock() {
+            let bucket = pool.entry(std::mem::take(&mut self.path)).or_default();
+            if bucket.len() < MAX_POOLED_CONNECTIONS_PER_PATH {
+                bucket.push(store);
+            }
+        }
+    }
+}
+
+fn open_bridge_store(database_path: &str) -> GooseResult<PooledStore> {
     if database_path.trim().is_empty() {
         return Err(GooseError::message("database_path is required"));
     }
-    GooseStore::open(Path::new(database_path))
+    let path = PathBuf::from(database_path);
+
+    let recycled = store_pool()
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.get_mut(&path).and_then(Vec::pop));
+    let store = match recycled {
+        Some(store) => store,
+        None => GooseStore::open(&path)?,
+    };
+
+    Ok(PooledStore {
+        path,
+        store: Some(store),
+    })
 }
 
 fn json_object_string(field_name: &str, value: &serde_json::Value) -> GooseResult<String> {
@@ -7733,6 +7805,41 @@ fn escape_json_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pooled_connection_count(path: &Path) -> usize {
+        store_pool()
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(Vec::len)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn open_bridge_store_recycles_pooled_connection_across_calls() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let db = tempdir.path().join("pool.sqlite");
+        let path_str = db.to_str().unwrap().to_string();
+
+        // First open creates and migrates a fresh connection.
+        {
+            let store = open_bridge_store(&path_str).unwrap();
+            assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+            // The connection is checked out, so the bucket is empty while it is in use.
+            assert_eq!(pooled_connection_count(&db), 0);
+        }
+        // Dropping the guard returns the connection to the pool for reuse.
+        assert_eq!(pooled_connection_count(&db), 1);
+
+        // The second open reuses the pooled connection rather than re-opening/migrating,
+        // and still observes the same (already-migrated) schema.
+        {
+            let store = open_bridge_store(&path_str).unwrap();
+            assert_eq!(pooled_connection_count(&db), 0);
+            assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        }
+        assert_eq!(pooled_connection_count(&db), 1);
+    }
 
     #[test]
     fn capture_arrival_next_focus_includes_recovery_sensor_capture_actions() {

@@ -10,8 +10,14 @@ use crate::{
     protocol::{DeviceType, ParsedFrame},
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 14;
+pub const CURRENT_SCHEMA_VERSION: i64 = 15;
 pub const DEFAULT_RAW_EVIDENCE_PAYLOAD_RETENTION_LIMIT_BYTES: i64 = 512 * 1024 * 1024;
+
+/// Generous upper bound on the decoded payload size of a single raw-evidence row.
+/// WHOOP BLE notifications are at most a few hundred bytes; 4 KiB leaves ~8x headroom.
+/// Used only to cheaply prove the payload table is under its retention limit without a
+/// full `SUM(LENGTH(payload_hex))` scan — never to bound what is actually stored.
+const MAX_RAW_EVIDENCE_PAYLOAD_BYTES_PER_ROW: i64 = 4 * 1024;
 
 const ALLOWED_METRIC_SOURCE_KINDS: [&str; 4] = [
     "device_counter",
@@ -188,7 +194,11 @@ pub struct RawEvidenceRow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawEvidencePayloadRetentionReport {
     pub limit_bytes: i64,
+    /// Measured payload bytes before compaction. Zero when the cheap row-count pre-check
+    /// proved the table was under `limit_bytes` and skipped the exact measurement.
     pub before_bytes: i64,
+    /// Measured payload bytes after compaction. Equals `before_bytes` when nothing was
+    /// compacted, and zero on the skipped cheap path (see `before_bytes`).
     pub after_bytes: i64,
     pub compacted_rows: i64,
     pub freed_bytes: i64,
@@ -890,6 +900,7 @@ pub struct DebugEventRow {
 impl GooseStore {
     pub fn open(path: &Path) -> GooseResult<Self> {
         let conn = Connection::open(path)?;
+        Self::configure_connection(&conn, /* read_only */ false)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -897,15 +908,56 @@ impl GooseStore {
 
     pub fn open_read_only(path: &Path) -> GooseResult<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Self::configure_connection(&conn, /* read_only */ true)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> GooseResult<Self> {
         let conn = Connection::open_in_memory()?;
+        Self::configure_connection(&conn, /* read_only */ false)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Apply the connection-level pragmas shared by every store handle.
+    ///
+    /// For read/write connections this selects the standard high-throughput, crash-safe
+    /// SQLite configuration: WAL lets readers run without blocking the writer, and
+    /// `synchronous = NORMAL` reduces each commit to a single WAL fsync instead of the
+    /// multiple rollback-journal fsyncs the default mode performs. `busy_timeout` lets a
+    /// connection wait for a transient lock instead of failing immediately with
+    /// `SQLITE_BUSY`, and the cache/mmap/temp pragmas trade a bounded amount of memory
+    /// for fewer syscalls on the hot read paths.
+    ///
+    /// Read-only connections skip the journaling pragmas (they require a write lock and
+    /// are meaningless without one) but still benefit from the read-side tuning. On an
+    /// in-memory database the journaling pragmas are silently no-ops, which is harmless.
+    fn configure_connection(conn: &Connection, read_only: bool) -> GooseResult<()> {
+        if read_only {
+            conn.execute_batch(
+                r#"
+                PRAGMA foreign_keys = ON;
+                PRAGMA busy_timeout = 5000;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA cache_size = -16000;
+                PRAGMA mmap_size = 268435456;
+                "#,
+            )?;
+        } else {
+            conn.execute_batch(
+                r#"
+                PRAGMA foreign_keys = ON;
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA busy_timeout = 5000;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA cache_size = -16000;
+                PRAGMA mmap_size = 268435456;
+                "#,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn immediate_transaction<F, T>(&self, operation: F) -> GooseResult<T>
@@ -1419,7 +1471,8 @@ impl GooseStore {
             INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (12);
             INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (13);
             INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (14);
-            PRAGMA user_version = 14;
+            INSERT OR IGNORE INTO goose_schema_migrations(version) VALUES (15);
+            PRAGMA user_version = 15;
             "#,
         )?;
         self.ensure_raw_evidence_columns()?;
@@ -1428,6 +1481,38 @@ impl GooseStore {
         self.ensure_daily_activity_metric_multi_row_source_kind()?;
         self.ensure_daily_recovery_metric_multi_row_source_kind()?;
         self.ensure_step_counter_sample_columns()?;
+        self.ensure_hot_path_indexes()?;
+        Ok(())
+    }
+
+    /// Create the indexes that back the hottest read paths.
+    ///
+    /// `raw_evidence_between` / `compact_raw_evidence_payloads_to_limit` filter and order
+    /// `raw_evidence` by `captured_at`, and `decoded_frames_between` joins `decoded_frames`
+    /// to `raw_evidence` on `evidence_id` then filters by `captured_at`. Without these
+    /// indexes both queries degrade into full table scans plus a nested-loop join whose
+    /// cost grows with total history rather than the requested time window.
+    ///
+    /// This runs after `ensure_*_columns` and is guarded by a column-existence check so a
+    /// partially-migrated or legacy table never aborts the whole migration — the same
+    /// defensive contract the column-ensure helpers follow.
+    fn ensure_hot_path_indexes(&self) -> GooseResult<()> {
+        if self
+            .table_columns_unchecked("raw_evidence")?
+            .contains("captured_at")
+        {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_raw_evidence_captured_at ON raw_evidence(captured_at);",
+            )?;
+        }
+        if self
+            .table_columns_unchecked("decoded_frames")?
+            .contains("evidence_id")
+        {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_decoded_frames_evidence_id ON decoded_frames(evidence_id);",
+            )?;
+        }
         Ok(())
     }
 
@@ -1955,6 +2040,47 @@ impl GooseStore {
             warnings_json
         ])?;
         Ok(changed > 0)
+    }
+
+    /// Build the [`DecodedFrameRow`] that [`Self::decoded_frame`] would return for a
+    /// just-inserted frame, without re-reading it from the database.
+    ///
+    /// The field mapping mirrors [`Self::insert_decoded_frame`] one-for-one, and
+    /// `captured_at` is stored verbatim from the raw-evidence insert, so for a freshly
+    /// inserted frame this row is byte-identical to the persisted one. Callers that hold
+    /// the parsed frame in memory (ingestion) use this to avoid a per-frame `SELECT` plus
+    /// a re-deserialization of `parsed_payload_json`/`warnings_json`.
+    pub fn decoded_frame_row_from_parsed(
+        frame_id: &str,
+        evidence_id: &str,
+        captured_at: &str,
+        parsed: &ParsedFrame,
+        parser_version: &str,
+    ) -> GooseResult<DecodedFrameRow> {
+        let parsed_payload_json = serde_json::to_string(&parsed.parsed_payload)
+            .map_err(|error| GooseError::message(error.to_string()))?;
+        let warnings_json = serde_json::to_string(&parsed.warnings)
+            .map_err(|error| GooseError::message(error.to_string()))?;
+        Ok(DecodedFrameRow {
+            frame_id: frame_id.to_string(),
+            evidence_id: evidence_id.to_string(),
+            captured_at: captured_at.to_string(),
+            device_type: device_type_name(parsed.device_type).to_string(),
+            raw_len: parsed.raw_len as i64,
+            header_len: parsed.header_len as i64,
+            declared_len: parsed.declared_len as i64,
+            payload_hex: parsed.payload_hex.clone(),
+            payload_crc_hex: parsed.payload_crc_hex.clone(),
+            header_crc_valid: parsed.header_crc_valid,
+            payload_crc_valid: parsed.payload_crc_valid,
+            packet_type: parsed.packet_type.map(i64::from),
+            packet_type_name: parsed.packet_type_name.clone(),
+            sequence: parsed.sequence.map(i64::from),
+            command_or_event: parsed.command_or_event.map(i64::from),
+            parsed_payload_json,
+            parser_version: parser_version.to_string(),
+            warnings_json,
+        })
     }
 
     pub fn start_capture_session(&self, input: CaptureSessionInput<'_>) -> GooseResult<bool> {
@@ -4592,7 +4718,7 @@ impl GooseStore {
         validate_required("start", start)?;
         validate_required("end", end)?;
 
-        let mut statement = self.conn.prepare(
+        let mut statement = self.conn.prepare_cached(
             r#"
             SELECT
                 evidence_id,
@@ -4637,11 +4763,43 @@ impl GooseStore {
         )?)
     }
 
+    /// Number of raw-evidence rows that still carry a payload. `COUNT(*)` is served from
+    /// an index and never reads the (potentially large) `payload_hex` values, so it is far
+    /// cheaper than [`Self::raw_evidence_payload_bytes`]. Used as a fast pre-check for
+    /// payload compaction.
+    fn raw_evidence_non_empty_payload_row_count(&self) -> GooseResult<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM raw_evidence WHERE payload_hex != ''",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn compact_raw_evidence_payloads_to_limit(
         &self,
         limit_bytes: i64,
     ) -> GooseResult<RawEvidencePayloadRetentionReport> {
         validate_non_negative("limit_bytes", limit_bytes)?;
+
+        // Fast pre-check before the full `SUM(LENGTH(payload_hex))` scan, which runs on
+        // every batch import. If even the most generous per-row payload estimate keeps the
+        // table under the limit, there is provably nothing to compact, so we skip reading
+        // every payload. `compacted_rows`/`freed_bytes` are zero (no work done); the byte
+        // totals are left at zero to signal that no exact measurement was taken on this
+        // cheap path — they are only meaningful when compaction actually inspected sizes.
+        let non_empty_payload_rows = self.raw_evidence_non_empty_payload_row_count()?;
+        let max_possible_bytes =
+            non_empty_payload_rows.saturating_mul(MAX_RAW_EVIDENCE_PAYLOAD_BYTES_PER_ROW);
+        if max_possible_bytes <= limit_bytes {
+            return Ok(RawEvidencePayloadRetentionReport {
+                limit_bytes,
+                before_bytes: 0,
+                after_bytes: 0,
+                compacted_rows: 0,
+                freed_bytes: 0,
+            });
+        }
+
         let before_bytes = self.raw_evidence_payload_bytes()?;
         if before_bytes <= limit_bytes {
             return Ok(RawEvidencePayloadRetentionReport {
@@ -4702,7 +4860,7 @@ impl GooseStore {
         validate_required("start", start)?;
         validate_required("end", end)?;
 
-        let mut statement = self.conn.prepare(
+        let mut statement = self.conn.prepare_cached(
             r#"
             SELECT
                 decoded_frames.frame_id,
@@ -5986,6 +6144,27 @@ impl GooseStore {
             return Err(GooseError::message(format!("unknown table: {table}")));
         }
         self.table_columns_unchecked(table)
+    }
+
+    /// Names of the indexes defined on `table`. Useful for storage diagnostics and for
+    /// asserting that the hot-path indexes were created by migration.
+    pub fn index_names_for_table(&self, table: &str) -> GooseResult<Vec<String>> {
+        if !is_known_table(table) {
+            return Err(GooseError::message(format!("unknown table: {table}")));
+        }
+        let mut statement = self.conn.prepare(&format!("PRAGMA index_list({table})"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names)
+    }
+
+    /// The connection's current journal mode (e.g. `"wal"`). Surfaces the configured
+    /// durability/throughput setting for diagnostics and tests.
+    pub fn journal_mode(&self) -> GooseResult<String> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?)
     }
 
     pub fn foreign_keys_enabled(&self) -> GooseResult<bool> {

@@ -74,8 +74,16 @@ final class OvernightRawNotificationSpool: @unchecked Sendable {
     return formatter
   }()
   private static let overnightProtection: FileProtectionType = .completeUntilFirstUserAuthentication
-  private static let rawNotificationSyncRecordInterval = 4
-  private static let rawNotificationSyncInterval: TimeInterval = 1
+  // `append(event:)` runs on the BLE producer thread. The buffered `FileHandle.write` is
+  // cheap (microseconds, lands in the OS page cache), but `synchronize()` (fsync /
+  // F_FULLFSYNC) costs single- to tens-of-milliseconds and is the only operation that can
+  // back-pressure CoreBluetooth packet delivery. Syncing every 4th record / 1s made ~25%
+  // of notifications pay that cost; every 32nd record / 2s keeps a bounded durability
+  // window (buffered writes still survive an app crash — only an OS/power loss within the
+  // window is at risk) while cutting fsync-induced stalls on the producer thread ~8x. The
+  // parallel SQLite mirror and resumable checkpoints provide additional durability.
+  private static let rawNotificationSyncRecordInterval = 32
+  private static let rawNotificationSyncInterval: TimeInterval = 2
   private static let eventLogSyncInterval: TimeInterval = 5
   private static let checkpointInterval: TimeInterval = 60
 

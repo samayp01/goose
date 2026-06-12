@@ -409,8 +409,19 @@ fn sleep_v1_unexpected_evidence_files(evidence_dir: &Path) -> Vec<String> {
     entries
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|filename| !filename.starts_with('.') && !allowed.contains(filename))
+        .filter(|filename| {
+            !filename.starts_with('.')
+                && !allowed.contains(filename)
+                && !is_sqlite_sidecar_file(filename)
+        })
         .collect()
+}
+
+/// SQLite creates transient sidecar files (`-wal`, `-shm`, `-journal`) next to a database
+/// while it is open in WAL or rollback-journal mode. They are runtime artifacts, never
+/// evidence content, so the evidence-folder validator must not flag them as unexpected.
+fn is_sqlite_sidecar_file(filename: &str) -> bool {
+    filename.ends_with("-wal") || filename.ends_with("-shm") || filename.ends_with("-journal")
 }
 
 fn sleep_v1_evidence_manifest_sha256(

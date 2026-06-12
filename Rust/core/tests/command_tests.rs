@@ -147,7 +147,7 @@ fn command_definitions_cover_generated_protocol_command_map_ids() {
     let generated_ids: std::collections::BTreeSet<u16> = generated_protocol_map
         .lines()
         .filter_map(|line| {
-            let columns: Vec<_> = line
+            let columns: Vec<&str> = line
                 .trim()
                 .trim_matches('|')
                 .split('|')
