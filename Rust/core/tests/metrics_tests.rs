@@ -289,6 +289,60 @@ fn goose_sleep_v0_reports_invalid_inputs_without_output() {
 }
 
 #[test]
+fn goose_sleep_v0_flags_impossible_latency_waso_duration_window_but_still_scores() {
+    // asleep (380) + latency (60) + WASO (60) = 500 > time in bed (400): physically
+    // impossible. v0 scores and flags (unlike v1 which rejects the window).
+    let result = goose_sleep_v0(&SleepInput {
+        start_time: "2026-05-27T22:30:00Z".to_string(),
+        end_time: "2026-05-28T05:10:00Z".to_string(),
+        sleep_duration_minutes: 380.0,
+        sleep_need_minutes: 480.0,
+        time_in_bed_minutes: 400.0,
+        midpoint_deviation_minutes: 0.0,
+        sleep_latency_minutes: 60.0,
+        wake_after_sleep_onset_minutes: 60.0,
+        disturbance_count: 0,
+        input_ids: Vec::new(),
+        ..Default::default()
+    });
+
+    assert!(
+        result
+            .quality_flags
+            .contains(&"latency_waso_duration_exceeds_time_in_bed".to_string()),
+        "{:?}",
+        result.quality_flags
+    );
+    // v0's contract is to score and flag, not reject, so an output is still produced.
+    assert!(result.output.is_some());
+}
+
+#[test]
+fn goose_sleep_v0_does_not_flag_consistent_window() {
+    // asleep (360) + latency (10) + WASO (20) = 390 <= time in bed (400): consistent.
+    let result = goose_sleep_v0(&SleepInput {
+        start_time: "2026-05-27T22:30:00Z".to_string(),
+        end_time: "2026-05-28T05:10:00Z".to_string(),
+        sleep_duration_minutes: 360.0,
+        sleep_need_minutes: 480.0,
+        time_in_bed_minutes: 400.0,
+        midpoint_deviation_minutes: 0.0,
+        sleep_latency_minutes: 10.0,
+        wake_after_sleep_onset_minutes: 20.0,
+        disturbance_count: 0,
+        input_ids: Vec::new(),
+        ..Default::default()
+    });
+
+    assert!(
+        !result
+            .quality_flags
+            .contains(&"latency_waso_duration_exceeds_time_in_bed".to_string())
+    );
+    assert!(result.output.is_some());
+}
+
+#[test]
 fn sleep_model_status_reports_setup_needed_without_history_or_permission() {
     let report = evaluate_sleep_model_status(&SleepModelStatusInput::default());
 

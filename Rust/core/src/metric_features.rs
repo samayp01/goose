@@ -6070,6 +6070,13 @@ fn low_quartile_mean_hr(features: &[&HeartRateFeature]) -> f64 {
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
+    // Empty input has no median. Return NaN rather than indexing `values[midpoint - 1]`,
+    // which underflows (panics in debug, OOB in release) when `len == 0`. Current callers
+    // guard emptiness; NaN keeps any future unguarded caller honest because it is rejected
+    // downstream by `require_finite_*` instead of silently becoming a 0 value.
+    if values.is_empty() {
+        return f64::NAN;
+    }
     values.sort_by(f64::total_cmp);
     let midpoint = values.len() / 2;
     if values.len() % 2 == 0 {
@@ -6435,4 +6442,20 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
 
 fn clamp_fraction(value: f64) -> f64 {
     value.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod median_tests {
+    use super::*;
+
+    #[test]
+    fn median_returns_nan_on_empty_without_panicking() {
+        assert!(median(Vec::new()).is_nan());
+    }
+
+    #[test]
+    fn median_handles_odd_and_even_lengths() {
+        assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), 2.5);
+    }
 }

@@ -1406,6 +1406,11 @@ fn round_1(value: f64) -> f64 {
 }
 
 fn median_f64(mut values: Vec<f64>) -> f64 {
+    // Empty input has no median; return NaN instead of underflowing `values[mid - 1]`
+    // (panics in debug, OOB in release) when `len == 0`. See `metric_features::median`.
+    if values.is_empty() {
+        return f64::NAN;
+    }
     values.sort_by(|left, right| left.total_cmp(right));
     let mid = values.len() / 2;
     if values.len() % 2 == 0 {
@@ -1561,4 +1566,20 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     i64::from(era) * 146_097 + i64::from(doe) - 719_468
+}
+
+#[cfg(test)]
+mod median_f64_tests {
+    use super::*;
+
+    #[test]
+    fn median_f64_returns_nan_on_empty_without_panicking() {
+        assert!(median_f64(Vec::new()).is_nan());
+    }
+
+    #[test]
+    fn median_f64_handles_odd_and_even_lengths() {
+        assert_eq!(median_f64(vec![3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median_f64(vec![4.0, 1.0, 3.0, 2.0]), 2.5);
+    }
 }

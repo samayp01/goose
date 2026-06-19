@@ -934,6 +934,13 @@ fn summarize_step_counter_segments(samples: &[StepCounterSampleRow]) -> StepSegm
             summary.steps += current.counter_value - previous.counter_value;
             summary.usable_segment_count += 1;
         } else {
+            // The counter decreased. This is either a genuine reset or a hardware-counter
+            // wraparound, but the physical counter width (u16/u32 modulus) is not yet
+            // decoded, so we cannot recover the wrapped delta without guessing. We
+            // deliberately treat the decrease as a reset and contribute 0 steps for this
+            // segment (a conservative undercount) rather than inventing steps from an
+            // assumed modulus. Flagged so the gap is visible. Revisit once the counter
+            // width is known.
             summary.reset_count += 1;
             summary
                 .quality_flags

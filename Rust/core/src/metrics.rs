@@ -909,6 +909,16 @@ pub fn goose_sleep_v0(input: &SleepInput) -> AlgorithmRunResult<SleepScoreOutput
     if input.sleep_duration_minutes > input.time_in_bed_minutes {
         quality_flags.push("duration_exceeds_time_in_bed".to_string());
     }
+    // Asleep time + time-to-fall-asleep + awake-during-night cannot exceed time in bed.
+    // v1 rejects this window outright; v0's contract is to score and flag, so surface the
+    // same inconsistency as a quality flag (5-minute tolerance matches v1's check).
+    if input.sleep_duration_minutes
+        + input.sleep_latency_minutes
+        + input.wake_after_sleep_onset_minutes
+        > input.time_in_bed_minutes + 5.0
+    {
+        quality_flags.push("latency_waso_duration_exceeds_time_in_bed".to_string());
+    }
     if input.sleep_latency_minutes >= 45.0 {
         quality_flags.push("long_sleep_latency".to_string());
     }
